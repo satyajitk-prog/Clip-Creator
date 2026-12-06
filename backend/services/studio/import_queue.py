@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -33,6 +34,7 @@ _INITIALIZED = b"STUDIO_IMPORT_QUEUE_V1\n"
 _VIDEO_EXTENSIONS = frozenset(
     {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".wmv"}
 )
+_ITEM_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,128}$")
 _TERMINAL = frozenset({"completed", "partial", "failed", "cancelled"})
 _PROJECT_TERMINAL = frozenset({"completed", "partial", "failed"})
 _UPLOADABLE = frozenset({"needs_source", "blocked", "failed"})
@@ -103,6 +105,8 @@ def _owned_child(root: Path, value: str) -> Path:
 
 
 def item_directory(item_id: str) -> Path:
+    if not _ITEM_ID_PATTERN.fullmatch(item_id):
+        raise QueueInvalid("queue item id is invalid")
     root = queue_root()
     root.mkdir(parents=True, exist_ok=True)
     return _owned_child(root, item_id)
@@ -353,7 +357,7 @@ def create_batch(
         window = raw.get("source_window") or "review"
         duration = raw.get("duration")
         expected_size = raw.get("size")
-        if not isinstance(item_id, str) or not item_id or len(item_id) > 128:
+        if not isinstance(item_id, str) or not _ITEM_ID_PATTERN.fullmatch(item_id):
             raise QueueInvalid("item id is invalid")
         if not client_name or len(client_name) > 255 or extension not in _VIDEO_EXTENSIONS:
             raise QueueInvalid("item file metadata is invalid")
@@ -497,12 +501,17 @@ def commit_source(
     size: int,
     sha256: str,
     subtitle_bytes: bytes | None = None,
+    *,
+    expected_batch_id: str | None = None,
 ) -> dict[str, Any]:
     if size <= 0 or not temporary_video.is_file():
         raise QueueInvalid("uploaded video is empty")
     item = get_item(item_id)
     if item["status"] not in _UPLOADABLE:
         raise QueueConflict("queue item is no longer uploadable")
+    expected_batch_id = expected_batch_id or item["batch_id"]
+    if item["batch_id"] != expected_batch_id:
+        raise QueueConflict("queue item belongs to a different batch")
     directory = item_directory(item_id)
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / f"source-{sha256[:16]}{extension}"
@@ -534,7 +543,11 @@ def commit_source(
             now = _now()
             with _transaction() as conn:
                 current = conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
-                if current is None or current["status"] not in _UPLOADABLE:
+                if (
+                    current is None
+                    or current["batch_id"] != expected_batch_id
+                    or current["status"] not in _UPLOADABLE
+                ):
                     raise QueueConflict("queue item changed during upload")
                 old_source, old_subtitle = current["source_rel"], current["subtitle_rel"]
                 updated = conn.execute(
@@ -543,7 +556,7 @@ def commit_source(
                         source_size=?,source_sha256=?,retry_requested=CASE
                             WHEN project_id IS NULL THEN retry_requested ELSE 1 END,
                         updated_at=?
-                    WHERE id=? AND status IN ('needs_source','blocked','failed')
+                    WHERE id=? AND batch_id=? AND status IN ('needs_source','blocked','failed')
                     """,
                     (
                         target.name,
@@ -552,6 +565,7 @@ def commit_source(
                         sha256,
                         now,
                         item_id,
+                        expected_batch_id,
                     ),
                 ).rowcount
                 if updated != 1:
@@ -1215,6 +1229,8 @@ def _reconcile_startup_locked(*, cleanup_uploads: bool = True) -> dict[str, Any]
         _set_paused("restart_paused")
     elif has_unknown:
         _set_paused("queue_result_unknown")
+    elif os.getenv("AUTOCLIP_DISABLE_AUTO_RESUME") == "1" and control_row["desired_state"] == "running":
+        _set_paused("restart_paused")
     elif not reasons and control_row["desired_state"] == "running":
         # An interrupted upload has no project claim. Its metadata survives and the
         # row remains needs_source until the user re-selects the file.

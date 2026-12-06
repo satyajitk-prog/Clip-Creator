@@ -120,6 +120,67 @@ def test_upload_disk_guard_uses_the_actual_multipart_size_before_writing(desktop
     assert import_queue.get_item("item-one")["status"] == "needs_source"
 
 
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        ("invalid.txt", b"not a subtitle"),
+        ("oversized.srt", b"x" * (2 * 1024 * 1024 + 1)),
+    ],
+    ids=["invalid-extension", "oversized"],
+)
+def test_invalid_queue_subtitle_is_rejected_before_video_staging(
+    desktop_client, monkeypatch, filename, payload
+):
+    create(desktop_client)
+
+    def should_not_open(*_args, **_kwargs):
+        raise AssertionError("invalid subtitles must be rejected before staging the video")
+
+    monkeypatch.setattr("backend.api.v1.studio.aiofiles.open", should_not_open)
+    response = desktop_client.put(
+        "/studio/import-queue/items/item-one/source",
+        files={
+            "video": ("fixture.mp4", b"video bytes", "video/mp4"),
+            "subtitle": (filename, payload, "text/plain"),
+        },
+    )
+    assert response.status_code == 422
+    assert import_queue.get_item("item-one")["status"] == "needs_source"
+
+
+def test_batch_upload_rejects_case_ambiguous_item_ids(desktop_client):
+    response = desktop_client.post(
+        "/studio/import-queue/batches",
+        json=payload("Item-One"),
+    )
+    assert response.status_code == 422
+    with pytest.raises(import_queue.QueueInvalid):
+        import_queue.item_directory("Item-One")
+
+
+def test_delayed_upload_cannot_attach_to_a_recreated_item_id(desktop_client, tmp_path):
+    old = create(desktop_client)
+    old_item = import_queue.get_item("item-one")
+    desktop_client.delete("/studio/import-queue/items/item-one")
+    replacement = payload()
+    replacement["batch_key"] = "new-batch-key"
+    create(desktop_client, replacement)
+    staged = tmp_path / ".upload-delayed.mp4"
+    staged.write_bytes(b"delayed old upload")
+
+    with pytest.raises(import_queue.QueueConflict):
+        import_queue.commit_source(
+            "item-one",
+            staged,
+            ".mp4",
+            staged.stat().st_size,
+            "delayed-sha",
+            expected_batch_id=old_item["batch_id"],
+        )
+    assert old["id"] != import_queue.get_item("item-one")["batch_id"]
+    assert import_queue.get_item("item-one")["status"] == "needs_source"
+
+
 def test_start_refuses_to_mark_running_when_the_scheduler_cannot_recover(desktop_client, monkeypatch):
     create(desktop_client)
     monkeypatch.setattr(import_queue, "_coordinator_alive", lambda: False)
@@ -167,6 +228,15 @@ def test_runtime_recovery_preserves_an_active_upload_temporary_file(desktop_clie
 
     import_queue.reconcile_startup()
     assert not active.exists()
+
+
+def test_disable_auto_resume_pauses_a_running_queue(desktop_client, monkeypatch):
+    create(desktop_client, payload(start=True))
+    monkeypatch.setenv("AUTOCLIP_DISABLE_AUTO_RESUME", "1")
+    import_queue.reconcile_startup()
+    queue = import_queue.read_queue()
+    assert queue["desired_state"] == "paused"
+    assert queue["last_error"] == "restart_paused"
 
 
 def test_start_immediately_batch_is_rejected_before_persistence_without_a_scheduler(

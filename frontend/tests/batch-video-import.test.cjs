@@ -11,7 +11,7 @@ async function fixture(options = {}) {
   const originals = {}, calls = [], routes = [], events = []
   let report = { ...ok(), persistent_batch_import: !!options.persistent }, requested = 0
   let durable = options.remoteQueue || emptyQueue()
-  const queueCalls = { create: [], upload: [], patch: [], control: [], retry: [], remove: [], clear: 0 }
+  const queueCalls = { read: 0, create: [], upload: [], patch: [], control: [], retry: [], remove: [], clear: 0 }
   const globals = { crypto: options.crypto || require('node:crypto').webcrypto, window, document: window.document, navigator: window.navigator, HTMLElement: window.HTMLElement, localStorage: window.localStorage, File: window.File, FormData: window.FormData, URL: window.URL, IS_REACT_ACT_ENVIRONMENT: true }
   for (const [key, value] of Object.entries(globals)) { originals[key] = Object.getOwnPropertyDescriptor(globalThis, key); Object.defineProperty(globalThis, key, { value, writable: true, configurable: true }) }
   const create = window.document.createElement.bind(window.document)
@@ -32,6 +32,7 @@ async function fixture(options = {}) {
       import: async body => { calls.push(body); if (options.upload) return options.upload(body, calls.length); return { project_id: 'p-' + calls.length } },
       get: async () => ({ generation: { status: 'rendering' } }),
       importQueue: async () => {
+        queueCalls.read++
         if (!options.persistent || options.queueReadFailure) throw new Error('durable queue unavailable')
         return durable
       },
@@ -304,6 +305,15 @@ test('desktop durable queue persists all metadata before serially saving managed
     await click(button(view.host, 'batchImport.closeQueue'))
     await flush()
     assert.ok(view.host.textContent.includes('batchImport.persistentSummary'))
+  } finally { await view.close() }
+})
+
+
+test('non-desktop readiness never probes or retries the durable queue API', async () => {
+  const view = await fixture()
+  try {
+    await flush(); await flush()
+    assert.equal(view.queueCalls.read, 0)
   } finally { await view.close() }
 })
 

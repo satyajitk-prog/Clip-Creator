@@ -1,6 +1,7 @@
 """Unified creative workspace. Legacy projects are adapted, never overwritten."""
 import asyncio
 import hashlib
+import logging
 import os
 import shutil
 import sqlite3
@@ -33,6 +34,8 @@ from backend.services.studio.import_receipts import idempotent_import
 from backend.services.studio.models import Draft, CreateDraft, DuplicateDraft, ExportDraftRequest, RewriteRequest, Preferences, Language, Scene, ImportOptions, ConfirmPlan, AppendPlatformsRequest, PostCopy
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+QUEUE_SUBTITLE_MAX_BYTES = 2 * 1024 * 1024
 
 
 def project_or_404(project_id: str, db: Session):
@@ -122,7 +125,7 @@ class InspectUrlBody(BaseModel):
 
 class DurableQueueItemInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    id: str = Field(min_length=1, max_length=128, pattern=r'^[A-Za-z0-9_-]+$')
+    id: str = Field(min_length=1, max_length=128, pattern=r'^[a-z0-9_-]+$')
     name: str = Field(min_length=1, max_length=255)
     extension: str = Field(min_length=2, max_length=10)
     size: Optional[int] = Field(default=None, gt=0)
@@ -170,7 +173,8 @@ def _queue_call(fn, *args, **kwargs):
         raise HTTPException(503, {'code': error.code, 'message': str(error)}) from None
     except import_queue.QueueUnavailable as error:
         raise HTTPException(503, {'code': error.code, 'message': str(error)}) from None
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as error:
+        logger.warning("Studio import queue I/O failed (%s)", type(error).__name__)
         raise HTTPException(503, {
             'code': 'queue_io_failed',
             'message': '批量队列无法读写；已有文件已保留',
@@ -213,6 +217,16 @@ async def upload_import_queue_source(
         extension = Path(video.filename or '').suffix.lower()
         if extension != item['extension'] or extension not in ('.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.flv', '.ts', '.mts', '.m2ts', '.mpg', '.mpeg', '.wmv'):
             raise HTTPException(422, '视频格式与队列条目不一致')
+        subtitle_bytes = None
+        if subtitle is not None:
+            if Path(subtitle.filename or '').suffix.lower() != '.srt':
+                raise HTTPException(422, '字幕文件仅支持 SRT')
+            declared_subtitle_size = getattr(subtitle, 'size', None)
+            if isinstance(declared_subtitle_size, int) and declared_subtitle_size > QUEUE_SUBTITLE_MAX_BYTES:
+                raise HTTPException(422, '字幕文件为空或超过 2 MB')
+            subtitle_bytes = await subtitle.read(QUEUE_SUBTITLE_MAX_BYTES + 1)
+            if not subtitle_bytes or len(subtitle_bytes) > QUEUE_SUBTITLE_MAX_BYTES:
+                raise HTTPException(422, '字幕文件为空或超过 2 MB')
         directory = import_queue.item_directory(item_id)
         directory.mkdir(parents=True, exist_ok=True)
         disk = await run_in_threadpool(shutil.disk_usage, directory)
@@ -233,7 +247,6 @@ async def upload_import_queue_source(
         temporary = directory / f'.upload-{uuid.uuid4().hex}{extension}'
         digest = hashlib.sha256()
         size = 0
-        subtitle_bytes = None
         try:
             async with aiofiles.open(temporary, 'wb') as target:
                 while chunk := await video.read(1024 * 1024):
@@ -256,12 +269,6 @@ async def upload_import_queue_source(
                     'code': 'queue_disk_low',
                     'message': '磁盘空间不足，无法安全保存这份队列素材',
                 })
-            if subtitle is not None:
-                if Path(subtitle.filename or '').suffix.lower() != '.srt':
-                    raise HTTPException(422, '字幕文件仅支持 SRT')
-                subtitle_bytes = await subtitle.read(2 * 1024 * 1024 + 1)
-                if not subtitle_bytes or len(subtitle_bytes) > 2 * 1024 * 1024:
-                    raise HTTPException(422, '字幕文件为空或超过 2 MB')
             queued = _queue_call(
                 import_queue.commit_source,
                 item_id,
@@ -270,6 +277,7 @@ async def upload_import_queue_source(
                 size,
                 digest.hexdigest(),
                 subtitle_bytes,
+                expected_batch_id=item['batch_id'],
             )
             return {'item': import_queue.public_item(queued)}
         finally:
@@ -302,7 +310,9 @@ async def upload_import_queue_subtitle(
     try:
         if Path(subtitle.filename or '').suffix.lower() != '.srt':
             raise HTTPException(422, '字幕文件仅支持 SRT')
-        payload = await subtitle.read(2 * 1024 * 1024 + 1)
+        payload = await subtitle.read(QUEUE_SUBTITLE_MAX_BYTES + 1)
+        if not payload or len(payload) > QUEUE_SUBTITLE_MAX_BYTES:
+            raise HTTPException(422, '字幕文件为空或超过 2 MB')
         item = _queue_call(import_queue.commit_subtitle, item_id, payload)
         return {'item': import_queue.public_item(item)}
     finally:

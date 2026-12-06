@@ -724,30 +724,42 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
   const [remoteQueue, setRemoteQueue] = useState<DurableImportQueue | null>(null)
   const [remoteQueueRevision, setRemoteQueueRevision] = useState(0)
   useEffect(() => {
+    if (!readiness?.persistent_batch_import) return
     let active = true
     let retryTimer: ReturnType<typeof setTimeout> | null = null
+    let generation = 0
     const load = async (attempt = 0) => {
+      const currentGeneration = generation
       if (typeof studioApi.importQueue !== 'function') return
       try {
         const next = await studioApi.importQueue()
-        if (active && typeof window !== 'undefined' && Array.isArray(next?.batches)) {
+        if (active && currentGeneration === generation && typeof window !== 'undefined' && Array.isArray(next?.batches)) {
           setRemoteQueue(next)
           return
         }
       } catch { /* backend may still be starting after a preview restart */ }
-      if (active && attempt < 4 && typeof window !== 'undefined') {
-        retryTimer = setTimeout(() => void load(attempt + 1), 500 * (attempt + 1))
+      if (active && currentGeneration === generation && attempt < 4 && typeof window !== 'undefined') {
+        retryTimer = setTimeout(() => {
+          retryTimer = null
+          void load(attempt + 1)
+        }, 500 * (attempt + 1))
       }
     }
-    void load()
-    const onFocus = () => void load()
+    const refresh = () => {
+      generation += 1
+      if (retryTimer) clearTimeout(retryTimer)
+      retryTimer = null
+      void load()
+    }
+    refresh()
+    const onFocus = () => refresh()
     window.addEventListener('focus', onFocus)
     return () => {
       active = false
       if (retryTimer) clearTimeout(retryTimer)
       window.removeEventListener('focus', onFocus)
     }
-  }, [remoteQueueRevision])
+  }, [remoteQueueRevision, readiness?.persistent_batch_import])
   const remoteBatches = Array.isArray(remoteQueue?.batches) ? remoteQueue.batches : []
   const remoteQueueCount = remoteBatches.reduce((count, batch) => count + (Array.isArray(batch.items) ? batch.items.length : 0), 0)
   const remoteActiveCount = remoteBatches.reduce((count, batch) =>
