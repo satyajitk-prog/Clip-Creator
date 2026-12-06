@@ -181,6 +181,23 @@ def test_delayed_upload_cannot_attach_to_a_recreated_item_id(desktop_client, tmp
     assert import_queue.get_item("item-one")["status"] == "needs_source"
 
 
+def test_delayed_subtitle_cannot_attach_to_a_recreated_item_id(desktop_client):
+    create(desktop_client)
+    old_item = import_queue.get_item("item-one")
+    desktop_client.delete("/studio/import-queue/items/item-one")
+    replacement = payload()
+    replacement["batch_key"] = "new-subtitle-batch-key"
+    create(desktop_client, replacement)
+
+    with pytest.raises(import_queue.QueueConflict):
+        import_queue.commit_subtitle(
+            "item-one",
+            b"1\n00:00:00,000 --> 00:00:01,000\nstale\n",
+            expected_batch_id=old_item["batch_id"],
+        )
+    assert import_queue.get_item("item-one")["status"] == "needs_source"
+
+
 def test_start_refuses_to_mark_running_when_the_scheduler_cannot_recover(desktop_client, monkeypatch):
     create(desktop_client)
     monkeypatch.setattr(import_queue, "_coordinator_alive", lambda: False)

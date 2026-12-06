@@ -310,11 +310,17 @@ async def upload_import_queue_subtitle(
     try:
         if Path(subtitle.filename or '').suffix.lower() != '.srt':
             raise HTTPException(422, '字幕文件仅支持 SRT')
+        item = _queue_call(import_queue.get_item, item_id)
         payload = await subtitle.read(QUEUE_SUBTITLE_MAX_BYTES + 1)
         if not payload or len(payload) > QUEUE_SUBTITLE_MAX_BYTES:
             raise HTTPException(422, '字幕文件为空或超过 2 MB')
-        item = _queue_call(import_queue.commit_subtitle, item_id, payload)
-        return {'item': import_queue.public_item(item)}
+        queued = _queue_call(
+            import_queue.commit_subtitle,
+            item_id,
+            payload,
+            expected_batch_id=item['batch_id'],
+        )
+        return {'item': import_queue.public_item(queued)}
     finally:
         await subtitle.close()
 

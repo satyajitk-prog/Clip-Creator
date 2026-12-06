@@ -589,8 +589,16 @@ def commit_source(
     return get_item(item_id)
 
 
-def commit_subtitle(item_id: str, subtitle_bytes: bytes) -> dict[str, Any]:
+def commit_subtitle(
+    item_id: str,
+    subtitle_bytes: bytes,
+    *,
+    expected_batch_id: str | None = None,
+) -> dict[str, Any]:
     item = get_item(item_id)
+    expected_batch_id = expected_batch_id or item["batch_id"]
+    if item["batch_id"] != expected_batch_id:
+        raise QueueConflict("queue item belongs to a different batch")
     if item["status"] not in _EDITABLE:
         raise QueueConflict("queue item is not editable")
     if not item.get("source_rel"):
@@ -615,16 +623,22 @@ def commit_subtitle(item_id: str, subtitle_bytes: bytes) -> dict[str, Any]:
         try:
             with _transaction() as conn:
                 current = conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
-                if current is None or current["status"] not in _EDITABLE or not current["source_rel"]:
+                if (
+                    current is None
+                    or current["batch_id"] != expected_batch_id
+                    or current["status"] not in _EDITABLE
+                    or not current["source_rel"]
+                ):
                     raise QueueConflict("queue item changed during subtitle upload")
                 old_subtitle = current["subtitle_rel"]
                 updated = conn.execute(
                     """
                     UPDATE items SET subtitle_rel=?,issue='',retry_requested=CASE
                         WHEN project_id IS NULL THEN retry_requested ELSE 1 END,
-                        updated_at=? WHERE id=? AND status IN ('needs_source','uploading','ready','blocked','failed')
+                        updated_at=? WHERE id=? AND batch_id=?
+                            AND status IN ('needs_source','uploading','ready','blocked','failed')
                     """,
-                    (target.name, _now(), item_id),
+                    (target.name, _now(), item_id, expected_batch_id),
                 ).rowcount
                 if updated != 1:
                     raise QueueConflict("queue item changed during subtitle upload")
